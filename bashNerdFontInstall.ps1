@@ -1,10 +1,12 @@
 <# 
-Install-NerdFontForGitBash.ps1
+Install-NerdFont-For-GitBash.ps1
 - Installs MesloLGS NF per-user (no admin).
 - Tries multiple download methods (Invoke-WebRequest, BITS, curl.exe).
-- Can install from a local file: -FontFilePath "C:\path\MesloLGS NF Regular.ttf"
-- Configures Git Bash (mintty) font via %APPDATA%\mintty\config
-- Also updates HKCU:\Console keys for bash consoles.
+- Supports offline install: -FontFilePath "C:\path\MesloLGS NF Regular.ttf"
+- Configures Git for Windows "Git Bash" (mintty) fonts via:
+   * %APPDATA%\mintty\config
+   * $HOME\.minttyrc
+- Also updates HKCU:\Console keys (if Git Bash is launched in a conhost window).
 #>
 
 param(
@@ -30,7 +32,44 @@ New-Item -ItemType Directory -Path $UserFontsDir -Force -ErrorAction SilentlyCon
 $TargetFontPath = Join-Path $UserFontsDir $FontFileName
 $HKCUFonts = "HKCU:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
 
-# Candidate download URLs
+# Try to detect Git for Windows installation (best-effort)
+function Get-GitForWindowsPath {
+  $candidates = @()
+  try {
+    $uninst = Get-ChildItem "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue
+    $wow = Get-ChildItem "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" -ErrorAction SilentlyContinue
+    $all = @($uninst + $wow)
+    foreach($k in $all){
+      try{
+        $disp = (Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue)."DisplayName"
+        $inst = (Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue)."InstallLocation"
+        if($disp -and $disp -match "Git" -and $inst -and (Test-Path $inst)){
+          $candidates += $inst
+        }
+      } catch {}
+    }
+  } catch {}
+  # Common defaults
+  $candidates += @(
+    "$env:ProgramFiles\Git",
+    "${env:ProgramFiles(x86)}\Git",
+    "C:\Program Files\Git",
+    "C:\Program Files (x86)\Git"
+  ) | Where-Object { Test-Path $_ }
+
+  $uniq = $candidates | Select-Object -Unique
+  if ($uniq) { return $uniq[0] }
+  return $null
+}
+
+$GitRoot = Get-GitForWindowsPath
+if ($GitRoot) {
+  Write-Info "Detected Git for Windows at: $GitRoot"
+} else {
+  Write-Warn "Could not auto-detect Git for Windows install path (continuing anyway)."
+}
+
+# Candidate download URLs for the font
 $Urls = @(
   "https://github.com/ryanoasis/nerd-fonts/raw/master/patched-fonts/Meslo/L/Regular/complete/MesloLGS%20NF%20Regular.ttf",
   "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/master/patched-fonts/Meslo/L/Regular/complete/MesloLGS%20NF%20Regular.ttf"
@@ -74,27 +113,48 @@ function Install-FontPerUser([string]$SourcePath){
   Write-Info "Installed per-user font: $FontDisplayName"
 }
 
-function Update-MinttyFont(){
-  $MinttyCfgDir = Join-Path $env:APPDATA "mintty"
-  $MinttyCfg = Join-Path $MinttyCfgDir "config"
-  New-Item -ItemType Directory -Path $MinttyCfgDir -Force | Out-Null
-  if(Test-Path $MinttyCfg){
-    $content = Get-Content $MinttyCfg -Raw
+function Update-MinttyConfig([string]$ConfigPath){
+  # Ensure dir exists
+  $dir = Split-Path $ConfigPath -Parent
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+
+  if(Test-Path $ConfigPath){
+    $content = Get-Content $ConfigPath -Raw
+    # Remove existing Font / FontHeight lines
     $content = $content -replace "(?im)^\s*Font=.*$",""
     $content = $content -replace "(?im)^\s*FontHeight=.*$",""
   } else {
     $content = ""
   }
   $content = ($content.Trim() + "`nFont=$FontName`nFontHeight=12`n").Trim() + "`n"
-  Set-Content -Path $MinttyCfg -Value $content -Encoding ASCII
-  Write-Info "Updated %APPDATA%\mintty\config to use '$FontName'"
+  Set-Content -Path $ConfigPath -Value $content -Encoding ASCII
+  Write-Info "Updated mintty config: $ConfigPath -> Font='$FontName'"
+}
+
+function Configure-GitBashMintty(){
+  # Primary user mintty config
+  $MinttyCfg = Join-Path $env:APPDATA "mintty\config"
+  Update-MinttyConfig -ConfigPath $MinttyCfg
+
+  # Also create/update ~/.minttyrc (mintty reads this for Git Bash too)
+  $HomeMintty = Join-Path $HOME ".minttyrc"
+  Update-MinttyConfig -ConfigPath $HomeMintty
+
+  # If we can see a system minttyrc in Git install, DO NOT overwrite it (admin required and affects all users).
+  if($GitRoot){
+    $SystemMintty = Join-Path $GitRoot "etc\minttyrc"
+    if (Test-Path $SystemMintty) {
+      Write-Info "System minttyrc exists ($SystemMintty). User configs will override; not touching system file."
+    }
+  }
 }
 
 function Update-ConsoleFont(){
+  # Apply to console keys that include 'bash' (covers Git Bash console launch, though Git Bash defaults to mintty)
   $ConsoleRoot = "HKCU:\Console"
   if(Test-Path $ConsoleRoot){
-    $targets = Get-ChildItem $ConsoleRoot | Where-Object { $_.Name -match "bash" }
-    if(-not $targets){ $targets = @(Get-Item $ConsoleRoot) } # fallback
+    $targets = Get-ChildItem $ConsoleRoot | Where-Object { $_.Name -match "bash|git-bash|git\\-bash" }
+    if(-not $targets){ $targets = @(Get-Item $ConsoleRoot) } # fallback generic
     foreach($t in $targets){
       try{
         New-ItemProperty -Path $t.PSPath -Name "FaceName" -Value $FontName -Force | Out-Null
@@ -117,7 +177,7 @@ try{
     $ok = Get-FontFromWeb -CandidateUrls $Urls -OutPath $tempFont
     if(-not $ok){
       Write-Warn "Online download failed. If you’re behind a proxy, manually download the TTF and rerun:"
-      Write-Host "  .\Install-NerdFontForGitBash.ps1 -FontFilePath `"C:\path\to\$FontFileName`""
+      Write-Host "  .\Install-NerdFont-For-GitBash.ps1 -FontFilePath `"C:\path\to\$FontFileName`""
       throw "Download blocked or failed."
     }
     $FontFilePath = $tempFont
@@ -126,10 +186,13 @@ try{
   }
 
   Install-FontPerUser -SourcePath $FontFilePath
-  Update-MinttyFont
+  Configure-GitBashMintty
   Update-ConsoleFont
 
-  Write-Host "`n✅ Done. Close and reopen Git Bash. In Git Bash → Options → Text, ensure the font shows as '$FontName'." -ForegroundColor Green
+  Write-Host "`n✅ Done." -ForegroundColor Green
+  Write-Host "   • Close and reopen **Git Bash**." -ForegroundColor Green
+  Write-Host "   • In Git Bash → Options → Text, the font should show as '$FontName'." -ForegroundColor Green
+  Write-Host "   • If you use Windows Terminal, set `"font.face`" to '$FontName' in its settings for the Git Bash profile." -ForegroundColor Green
 }
 catch{
   Write-Err $_
